@@ -1,0 +1,198 @@
+
+name: VENOM Standalone Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build VENOM
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout VENOM Repository
+        uses: actions/checkout@v4
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Extract VENOM Source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP=$(find "$GITHUB_WORKSPACE" \
+            -maxdepth 1 \
+            -type f \
+            -name 'Venom_Standalone*.zip' \
+            -print -quit)
+
+          if [[ -z "$ZIP" ]]; then
+            echo "::error::VENOM source ZIP not found!"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/venom-source"
+
+          unzip -oq "$ZIP" \
+            -d "$RUNNER_TEMP/venom-source"
+
+          PROJECT=$(find "$RUNNER_TEMP/venom-source" \
+            -type f \
+            -name 'Venom.csproj' \
+            -print -quit)
+
+          if [[ -z "$PROJECT" ]]; then
+            echo "::error::Venom.csproj not found!"
+            exit 1
+          fi
+
+          echo "VENOM_PROJECT=$PROJECT" >> "$GITHUB_ENV"
+          echo "VENOM_DIR=$(dirname "$PROJECT")" >> "$GITHUB_ENV"
+
+          echo "VENOM source extracted successfully!"
+
+      - name: Download tModLoader
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/tml"
+
+          curl --fail --location --retry 3 \
+            "https://github.com/tModLoader/tModLoader/releases/download/v2026.09.3.1/tModLoader.zip" \
+            --output "$RUNNER_TEMP/tml/tModLoader.zip"
+
+          test -s "$RUNNER_TEMP/tml/tModLoader.zip"
+
+      - name: Extract tModLoader
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/tml/game"
+
+          unzip -oq "$RUNNER_TEMP/tml/tModLoader.zip" \
+            -d "$RUNNER_TEMP/tml/game"
+
+          TML_DLL=$(find "$RUNNER_TEMP/tml/game" \
+            -type f \
+            -name 'tModLoader.dll' \
+            -print -quit)
+
+          if [[ -z "$TML_DLL" ]]; then
+            echo "::error::tModLoader.dll not found!"
+            exit 1
+          fi
+
+          TML_DIR=$(dirname "$TML_DLL")
+
+          echo "TML_DLL=$TML_DLL" >> "$GITHUB_ENV"
+          echo "TML_DIR=$TML_DIR" >> "$GITHUB_ENV"
+
+          echo "tModLoader located successfully!"
+
+      - name: Prepare VENOM ModSources
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TARGETS=$(find "$TML_DIR" \
+            -type f \
+            -name 'tMLMod.targets' \
+            -print -quit)
+
+          if [[ -z "$TARGETS" ]]; then
+            echo "::error::tMLMod.targets not found in installation!"
+            exit 1
+          fi
+
+          mkdir -p "$TML_DIR/ModSources"
+
+          python3 - "$TML_DIR/ModSources/tModLoader.targets" "$TARGETS" <<'PY'
+          import sys
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          output = Path(sys.argv[1])
+          target = Path(sys.argv[2]).resolve()
+
+          root = ET.Element("Project", {
+              "ToolsVersion": "14.0",
+              "xmlns": "http://schemas.microsoft.com/developer/msbuild/2003"
+          })
+
+          ET.SubElement(root, "Import", {
+              "Project": str(target)
+          })
+
+          ET.ElementTree(root).write(
+              output,
+              encoding="utf-8",
+              xml_declaration=True
+          )
+
+          print("Created:", output)
+          PY
+
+          MOD_DIR="$TML_DIR/ModSources/Venom"
+
+          mkdir -p "$MOD_DIR"
+
+          cp -a "$VENOM_DIR/." "$MOD_DIR/"
+
+          if [[ ! -f "$MOD_DIR/Venom.csproj" ]]; then
+            echo "::error::VENOM project missing!"
+            exit 1
+          fi
+
+          echo "VENOM_BUILD_DIR=$MOD_DIR" >> "$GITHUB_ENV"
+
+      - name: Compile VENOM
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$TML_DIR"
+
+          mkdir -p "$RUNNER_TEMP/venom-save/Mods"
+
+          dotnet "$TML_DLL" \
+            -build "$VENOM_BUILD_DIR" \
+            -tmlsavedirectory "$RUNNER_TEMP/venom-save"
+
+      - name: Verify VENOM Build
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TMOD=$(find "$RUNNER_TEMP/venom-save/Mods" \
+            -type f \
+            -name 'Venom.tmod' \
+            -print -quit)
+
+          if [[ -z "$TMOD" ]]; then
+            echo "::error::Venom.tmod was not generated!"
+            exit 1
+          fi
+
+          echo "================================"
+          echo "VENOM BUILD SUCCESSFUL!"
+          echo "================================"
+
+          ls -lh "$TMOD"
+
+      - name: Upload VENOM Mod
+        uses: actions/upload-artifact@v4
+        with:
+          name: VENOM-Standalone
+          path: ${{ runner.temp }}/venom-save/Mods/Venom.tmod
+          if-no-files-found: error
+          retention-days: 14
